@@ -85,6 +85,43 @@ def weights_verification_table(bridge, megatron_model) -> Table:
     return table
 
 
+def _grouped_expert_weight_view(module: torch.nn.Module, index: int) -> Optional[torch.Tensor]:
+    """Resolve a legacy expert weight to a view of a packed grouped-linear parameter."""
+    weight = getattr(module, "weight", None)
+    if not (
+        getattr(module, "single_grouped_weight", False)
+        and isinstance(weight, torch.Tensor)
+        and weight.ndim == 3
+        and weight.shape[0] == getattr(module, "num_gemms", None)
+        and 0 <= index < weight.shape[0]
+    ):
+        return None
+
+    view = weight.detach()[index]
+    for attr in ("tensor_model_parallel", "partition_stride", "allreduce", "sequence_parallel"):
+        if hasattr(weight, attr):
+            setattr(view, attr, getattr(weight, attr))
+    if hasattr(weight, "partition_dim"):
+        view.partition_dim = weight.partition_dim - 1
+    return view
+
+
+def _named_parameters_with_expert_views(model: torch.nn.Module) -> Iterable[Tuple[str, torch.Tensor]]:
+    """Expose packed grouped-linear weights under the existing per-expert mapping names.
+
+    The views share storage with the training parameter. No parameters are registered
+    or replaced, so optimizer state and the performance grouped-GEMM layout stay intact.
+    """
+    for name, param in model.named_parameters():
+        module_name, _, leaf = name.rpartition(".")
+        module = model.get_submodule(module_name)
+        if leaf == "weight" and _grouped_expert_weight_view(module, 0) is not None:
+            for index in range(module.num_gemms):
+                yield f"{name}{index}", _grouped_expert_weight_view(module, index)
+        else:
+            yield name, param
+
+
 def get_module_and_param_from_name(
     models: MegatronModule | List[MegatronModule],
     param_name: str,
@@ -162,6 +199,12 @@ def get_module_and_param_from_name(
         temp_module = module
 
         for i, part in enumerate(parts):
+            if i == len(parts) - 1 and getattr(param, part, None) is None:
+                match = re.fullmatch(r"weight(\d+)", part)
+                if match is not None:
+                    view = _grouped_expert_weight_view(param, int(match.group(1)))
+                    if view is not None:
+                        return param, view
             if not hasattr(param, part):
                 return None
             param = getattr(param, part)

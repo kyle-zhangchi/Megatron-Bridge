@@ -63,6 +63,7 @@ from megatron.bridge.models.conversion.transformers_compat import (
     rope_theta_from_hf,
 )
 from megatron.bridge.models.conversion.utils import (
+    _named_parameters_with_expert_views,
     extract_sort_key,
     get_module_and_param_from_name,
     persistent_buffers,
@@ -790,7 +791,9 @@ class MegatronModelBridge(
 
         for vp_stage, model in enumerate(models_list):
             # persistent buffers are part of the model's state_dict, but not the named_parameters, so we must include them here separately
-            for local_param_name, _ in itertools.chain(model.named_parameters(), persistent_buffers(model)):
+            for local_param_name, _ in itertools.chain(
+                _named_parameters_with_expert_views(model), persistent_buffers(model)
+            ):
                 if "_extra_state" in local_param_name:
                     continue
                 local_param_name = self._unwrap_name(local_param_name)
@@ -1268,14 +1271,17 @@ class MegatronModelBridge(
         _grouped_buffers: Dict[str, Dict[int, torch.Tensor]] = {}
 
         for task in self._with_progress_tracking(megatron_to_hf_tasks, "Converting to HuggingFace", show_progress):
-            if isinstance(task.param_weight, DTensor):
+            megatron_weights = task.param_weight
+            if task.megatron_module is not None and getattr(task.megatron_module, "single_grouped_weight", False):
+                # Cached views can refer to old storage after parameter offload/reload.
+                # Resolve the expert slice from the current packed training parameter.
+                _, megatron_weights = get_module_and_param_from_name(megatron_model, task.param_name, task.vp_stage)
+            if isinstance(megatron_weights, DTensor):
                 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
                     uneven_dtensor_to_full_tensor,
                 )
 
-                megatron_weights = uneven_dtensor_to_full_tensor(task.param_weight)
-            else:
-                megatron_weights = task.param_weight
+                megatron_weights = uneven_dtensor_to_full_tensor(megatron_weights)
             megatron_module = task.megatron_module
             if self._should_skip_mtp_duplicate_embedding_export(task, megatron_model):
                 megatron_weights = None
@@ -1585,7 +1591,9 @@ class MegatronModelBridge(
         tasks = [None] * len(sorted_global_param_names_all_pp_ranks)
         for vp_stage, model in enumerate(megatron_model):
             # persistent buffers are part of the model's state_dict, but not the named_parameters, so we must include them here separately
-            for local_name, _ in itertools.chain(model.named_parameters(), persistent_buffers(model)):
+            for local_name, _ in itertools.chain(
+                _named_parameters_with_expert_views(model), persistent_buffers(model)
+            ):
                 if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
@@ -1689,7 +1697,9 @@ class MegatronModelBridge(
             Float8BlockwiseQTensor = None
 
         for vp_stage, model in enumerate(megatron_model):
-            for local_name, _ in itertools.chain(model.named_parameters(), persistent_buffers(model)):
+            for local_name, _ in itertools.chain(
+                _named_parameters_with_expert_views(model), persistent_buffers(model)
+            ):
                 if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
@@ -1786,7 +1796,9 @@ class MegatronModelBridge(
 
         # 3) Fill tasks for params that are local to this rank.
         for vp_stage, model in enumerate(megatron_model):
-            for local_name, _ in itertools.chain(model.named_parameters(), persistent_buffers(model)):
+            for local_name, _ in itertools.chain(
+                _named_parameters_with_expert_views(model), persistent_buffers(model)
+            ):
                 if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
